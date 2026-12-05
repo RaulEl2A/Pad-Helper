@@ -100,6 +100,8 @@ def build_ts_chemical_index(ts_data: Dict[str, Any]) -> Dict[str, Dict[str, Any]
             usage = stage_row.get("usage", {}) or {}
 
             for ts_name, raw_value in usage.items():
+                if raw_value is None:
+                    continue
                 key = normalize_chemical_name(ts_name)
                 if not key:
                     continue

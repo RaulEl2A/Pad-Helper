@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def build_pad_data_document(
@@ -51,6 +51,10 @@ def build_pad_data_document(
             {
                 "name": _text(chemical.get("name")),
                 "code": _text(chemical.get("code")),
+                "source_column": chemical.get("column_letter"),
+                "last_stage_used_amount": _number(
+                    chemical.get("last_stage_used_amount")
+                ),
                 "quantity": {
                     "value": _number(chemical.get("current_gallons")),
                     "unit": None,
@@ -62,6 +66,7 @@ def build_pad_data_document(
     sandinfo = (ttmt_data or {}).get("sandinfo_stage_data", {})
     sand_stages = [
         {
+            "source_row": _number(row.get("source_row")),
             "well_name": _text(row.get("well_name")),
             "stage_number": _number(row.get("stage_number")),
             "design": {
@@ -77,6 +82,7 @@ def build_pad_data_document(
     ]
     time_log = [
         {
+            "source_row": _number(row.get("source_row")),
             "well_name": _text(row.get("well_name")),
             "stage_number": _number(row.get("stage_number")),
             "attempt": _json_value(row.get("attempt")),
@@ -94,9 +100,21 @@ def build_pad_data_document(
     source_rows = []
     for well_name, well_data in (ts_data or {}).items():
         chem_tab = (well_data or {}).get("chem_tab", {})
+        database_data = dict(well_data.get("database_tab", {}) or {})
+        database_data.setdefault(
+            "chemical_column_pairs",
+            [
+                {"design_column": design, "database_column": actual}
+                for design, actual in zip(
+                    _excel_columns("AI", "BB"),
+                    _excel_columns("EJ", "FC"),
+                )
+            ],
+        )
         chemical_names = [
             _text(name) for name in chem_tab.get("chemical_names", [])
         ]
+        source_chemical_columns = chem_tab.get("chemical_columns", {}) or {}
         chemical_stages = []
         for row in chem_tab.get("stage_strap_rows", []) or []:
             usage = row.get("usage", {}) or {}
@@ -112,7 +130,15 @@ def build_pad_data_document(
             {
                 "well_name": str(well_name).strip(),
                 "source_file": _text(well_data.get("source_file")),
+                "info_cells": _json_value(
+                    (well_data.get("info_tab", {}) or {}).get("cells", {})
+                ),
+                "database": _json_value(database_data),
                 "chemical_names": chemical_names,
+                "chemical_positions": [
+                    _number(source_chemical_columns.get(name))
+                    for name in chemical_names
+                ],
                 "chemical_usage_units": {name: None for name in chemical_names},
                 "chemical_stages": chemical_stages,
                 "skipped_future_stage_rows": _number(
@@ -176,12 +202,13 @@ def build_pad_data_document(
             "sand": {
                 "on_location": {
                     "value": _number(sandbol.get("sand_on_location")),
-                    "unit": "lb",
+                    "unit": None,
                 },
                 "load_ids": [
                     _text(value)
                     for value in sandbol.get("raw_loads", []) or []
                 ],
+                "loads": _json_value(sandbol.get("records", []) or []),
                 "stages": sand_stages,
                 "total_design_lb": _number(sandinfo.get("total_design")),
             },
@@ -190,6 +217,15 @@ def build_pad_data_document(
         "tech_sheets": tech_sheets,
         "diagnostics": {
             "tmt": list((ttmt_data or {}).get("warnings", []) or []),
+            "tmt_details": _json_value(
+                (ttmt_data or {}).get("diagnostics", []) or []
+            ),
+            "tech_sheets": {
+                str(well_name): _json_value(
+                    well_data.get("diagnostics", []) or []
+                )
+                for well_name, well_data in (ts_data or {}).items()
+            },
             "application": list(diagnostics or []),
         },
     }
@@ -225,7 +261,7 @@ def adapt_pad_data_document(
         ],
         "well_count": len(well_names),
         "stages_per_well": stages_per_well,
-        "total_stages": pad.get("total_planned_stages") or 0.0,
+        "total_stages": pad.get("total_planned_stages"),
     }
 
     chemicals = [
@@ -233,6 +269,13 @@ def adapt_pad_data_document(
             "name": row.get("name") or "",
             "current_gallons": (row.get("quantity") or {}).get("value"),
             "code": row.get("code") or "",
+            "column_letter": row.get("source_column"),
+            "column_index": (
+                _column_number(row["source_column"]) - 1
+                if row.get("source_column")
+                else None
+            ),
+            "last_stage_used_amount": row.get("last_stage_used_amount"),
         }
         for row in pad.get("chemicals", [])
     ]
@@ -242,13 +285,10 @@ def adapt_pad_data_document(
     load_counts: Dict[str, int] = {}
     for load_id in load_ids:
         load_counts[load_id] = load_counts.get(load_id, 0) + 1
-    sand_warnings = [
-        f"Load {load_id} appears {count} times"
-        for load_id, count in load_counts.items()
-        if count != 2
-    ]
+    sand_warnings: List[str] = []
     sand_stage_rows = [
         {
+            "source_row": row.get("source_row"),
             "well_name": row.get("well_name") or "",
             "stage_number": row.get("stage_number"),
             "design_mass": (row.get("design") or {}).get("value"),
@@ -265,6 +305,7 @@ def adapt_pad_data_document(
         },
         "sandbol_tab": {
             "sand_on_location": (sand.get("on_location") or {}).get("value"),
+            "records": list(sand.get("loads", []) or []),
             "raw_loads": load_ids,
             "cleaned_loads": sorted(load_counts),
             "cleaned_load_count": len(load_counts),
@@ -272,18 +313,21 @@ def adapt_pad_data_document(
         },
         "sandinfo_completed": {
             "completed_by_well": completed_by_well,
-            "total_completed_stages": _sum(completed_by_well.values()),
+            "total_completed_stages": _sum_or_none(completed_by_well.values()),
         },
         "sandinfo_stage_data": {
             "total_design": sand.get("total_design_lb"),
-            "actual_pumped_total": _sum(
-                row.get("actual_mass") for row in sand_stage_rows
+            "actual_pumped_total": (
+                _sum_or_none(row.get("actual_mass") for row in sand_stage_rows)
+                if sand_stage_rows
+                else None
             ),
             "stage_rows": sand_stage_rows,
         },
         "timelog_data": {
             "rows": [
                 {
+                    "source_row": row.get("source_row"),
                     "well_name": row.get("well_name") or "",
                     "stage_number": row.get("stage_number"),
                     "attempt": row.get("attempt"),
@@ -299,18 +343,32 @@ def adapt_pad_data_document(
             ]
         },
         "warnings": list(document.get("diagnostics", {}).get("tmt", []) or []),
+        "diagnostics": list(
+            document.get("diagnostics", {}).get("tmt_details", []) or []
+        ),
     }
 
     ts_data: Dict[str, Any] = {}
     for sheet in document.get("tech_sheets", []):
         chemical_names = list(sheet.get("chemical_names", []) or [])
         chemical_columns = {
-            name: index for index, name in enumerate(chemical_names, start=5)
+            name: index
+            for name, index in zip(
+                chemical_names,
+                sheet.get("chemical_positions", [None] * len(chemical_names)),
+            )
+            if index is not None
         }
         stage_rows = []
         usage_by_stage: Dict[str, Dict[str, Any]] = {}
         for row in sheet.get("chemical_stages", []):
-            usage = dict(zip(chemical_names, row.get("usage", [])))
+            if "usage" in row:
+                usage = dict(zip(chemical_names, row.get("usage", [])))
+            else:
+                usage = {
+                    item.get("name", ""): item.get("value")
+                    for item in row.get("chemicals", [])
+                }
             stage_number = row.get("stage_number")
             stage_rows.append(
                 {
@@ -326,6 +384,8 @@ def adapt_pad_data_document(
             usage_by_stage[_stage_key(stage_number)] = usage
 
         ts_data[sheet["well_name"]] = {
+            "info_tab": {"cells": dict(sheet.get("info_cells", {}) or {})},
+            "database_tab": dict(sheet.get("database", {}) or {}),
             "pipe_sections": [
                 {
                     "pipe_type": row.get("pipe_type") or "",
@@ -356,6 +416,12 @@ def adapt_pad_data_document(
                 "warnings": list(sheet.get("warnings", []) or []),
             },
             "source_file": sheet.get("source_file") or "",
+            "diagnostics": list(
+                document.get("diagnostics", {})
+                .get("tech_sheets", {})
+                .get(sheet["well_name"], [])
+                or []
+            ),
         }
 
     return ttmt_data, ts_data
@@ -382,10 +448,11 @@ def load_pad_data_file(path: str | Path) -> Dict[str, Any]:
 def _validate_document(document: Any) -> None:
     if not isinstance(document, dict):
         raise ValueError("Pad Helper JSON must contain a JSON object.")
-    if document.get("schema_version") != SCHEMA_VERSION:
+    schema_version = document.get("schema_version")
+    if schema_version not in (1, SCHEMA_VERSION):
         raise ValueError(
             f"Unsupported Pad Helper JSON schema version: "
-            f"{document.get('schema_version')!r}"
+            f"{schema_version!r}"
         )
     pad = document.get("pad")
     if not isinstance(pad, dict) or not isinstance(pad.get("wells"), list):
@@ -415,11 +482,30 @@ def _validate_document(document: Any) -> None:
     for chemical in pad.get("chemicals", []):
         if not isinstance(chemical, dict):
             raise ValueError("Each pad chemical must be an object.")
+        source_column = chemical.get("source_column")
+        if source_column is not None and not isinstance(source_column, str):
+            raise ValueError("Chemical source_column must be a string or null.")
         _validate_measurement(
             chemical.get("quantity"),
             "chemical quantity",
             allowed_units=(None, "gal", "lb"),
         )
+        _validate_numeric_value(
+            chemical.get("last_stage_used_amount"),
+            "last-stage chemical usage",
+        )
+
+    source_columns = [
+        chemical.get("source_column")
+        for chemical in pad.get("chemicals", [])
+        if chemical.get("source_column") is not None
+    ]
+    if source_columns:
+        expected_columns = _excel_columns("I", "AG")
+        if source_columns != expected_columns:
+            raise ValueError(
+                "ChemDispatch source columns must preserve the I:AG positions without gaps or shifts."
+            )
 
     sand = pad.get("sand")
     if not isinstance(sand, dict):
@@ -427,8 +513,20 @@ def _validate_document(document: Any) -> None:
     _validate_measurement(
         sand.get("on_location"),
         "sand on location",
-        allowed_units=("lb",),
+        allowed_units=("lb", None),
     )
+    if not isinstance(sand.get("loads", []), list):
+        raise ValueError("pad.sand.loads must be an array.")
+    for load in sand.get("loads", []):
+        if not isinstance(load, dict):
+            raise ValueError("Each SandBOL load must be an object.")
+        _validate_numeric_value(load.get("source_row"), "SandBOL source row")
+        for field in ("miles", "individual_box_weight", "remaining_sand"):
+            _validate_numeric_value(load.get(field), f"SandBOL {field}")
+        if not isinstance(load.get("missing_fields", []), list):
+            raise ValueError("SandBOL missing_fields must be an array.")
+        if not isinstance(load.get("invalid_values", {}), dict):
+            raise ValueError("SandBOL invalid_values must be an object.")
     if not isinstance(sand.get("stages", []), list):
         raise ValueError("pad.sand.stages must be an array.")
     for stage in sand.get("stages", []):
@@ -458,7 +556,7 @@ def _validate_document(document: Any) -> None:
         if not isinstance(sheet, dict):
             raise ValueError("Each Tech Sheet entry must be an object.")
         well_name = sheet.get("well_name")
-        if well_name not in well_names:
+        if not isinstance(well_name, str) or well_name not in well_names:
             raise ValueError(
                 f"Tech Sheet well {well_name!r} is not present in the TMT well list."
             )
@@ -475,17 +573,85 @@ def _validate_document(document: Any) -> None:
             if not isinstance(stage, dict):
                 raise ValueError("Each Tech Sheet chemical stage must be an object.")
             _validate_numeric_value(stage.get("stage_number"), "Tech Sheet stage number")
-            if not isinstance(stage.get("chemicals", []), list):
-                raise ValueError("Tech Sheet stage chemicals must be an array.")
-            for chemical in stage.get("chemicals", []):
-                if not isinstance(chemical, dict):
-                    raise ValueError("Each Tech Sheet chemical usage must be an object.")
-                unit = chemical.get("unit")
-                if unit not in (None, "gal", "lb"):
+            if "usage" in stage:
+                usage = stage.get("usage")
+                if not isinstance(usage, list):
+                    raise ValueError("Tech Sheet stage usage must be an array.")
+                if schema_version == SCHEMA_VERSION and len(usage) != len(
+                    sheet.get("chemical_names", [])
+                ):
                     raise ValueError(
-                        f"Unsupported Tech Sheet chemical unit: {unit!r}."
+                        "Tech Sheet stage usage length must match chemical_names."
                     )
-                _validate_numeric_value(chemical.get("value"), "chemical usage")
+                for value in usage:
+                    _validate_numeric_value(value, "chemical usage")
+            else:
+                chemicals = stage.get("chemicals", [])
+                if not isinstance(chemicals, list):
+                    raise ValueError("Tech Sheet stage chemicals must be an array.")
+                for chemical in chemicals:
+                    if not isinstance(chemical, dict):
+                        raise ValueError("Each Tech Sheet chemical usage must be an object.")
+                    unit = chemical.get("unit")
+                    if unit not in (None, "gal", "lb"):
+                        raise ValueError(
+                            f"Unsupported Tech Sheet chemical unit: {unit!r}."
+                        )
+                    _validate_numeric_value(chemical.get("value"), "chemical usage")
+        if schema_version == SCHEMA_VERSION:
+            chemical_names = sheet.get("chemical_names", [])
+            if not isinstance(chemical_names, list) or not all(
+                isinstance(name, str) for name in chemical_names
+            ):
+                raise ValueError("Tech Sheet chemical_names must be an array of strings.")
+            if len(set(chemical_names)) != len(chemical_names):
+                raise ValueError("Tech Sheet chemical_names cannot contain duplicates.")
+            chemical_positions = sheet.get("chemical_positions", [])
+            if not isinstance(chemical_positions, list) or len(
+                chemical_positions
+            ) != len(chemical_names):
+                raise ValueError(
+                    "Tech Sheet chemical_positions must align with chemical_names."
+                )
+            if any(
+                position is not None
+                and (not isinstance(position, int) or position < 1)
+                for position in chemical_positions
+            ):
+                raise ValueError(
+                    "Tech Sheet chemical positions must be positive Excel column numbers."
+                )
+            if len(set(chemical_positions)) != len(chemical_positions):
+                raise ValueError("Tech Sheet chemical positions cannot be duplicated.")
+            expected_pairs = [
+                {"design_column": design, "database_column": actual}
+                for design, actual in zip(
+                    _excel_columns("AI", "BB"),
+                    _excel_columns("EJ", "FC"),
+                )
+            ]
+            database = sheet.get("database", {}) or {}
+            if database.get("chemical_column_pairs") != expected_pairs:
+                raise ValueError(
+                    "Tech Sheet chemical column map must preserve AI:BB to EJ:FC positions."
+                )
+            if not isinstance(sheet.get("info_cells", {}), dict):
+                raise ValueError("Tech Sheet info_cells must be an object.")
+            if not isinstance(database.get("rows", []), list):
+                raise ValueError("Tech Sheet database rows must be an array.")
+            for row in database.get("rows", []):
+                if not isinstance(row, dict):
+                    raise ValueError("Each Database row must be an object.")
+                _validate_numeric_value(row.get("source_row"), "Database source row")
+                actual_values = row.get("actual_chemical_values", {})
+                if not isinstance(actual_values, dict):
+                    raise ValueError("Database actual_chemical_values must be an object.")
+                for value in actual_values.values():
+                    _validate_numeric_value(value, "Database actual chemical usage")
+                if not isinstance(row.get("invalid_actual_chemical_values", {}), dict):
+                    raise ValueError(
+                        "Database invalid_actual_chemical_values must be an object."
+                    )
         for section in sheet.get("pipe_sections", []):
             if not isinstance(section, dict):
                 raise ValueError("Each Tech Sheet pipe section must be an object.")
@@ -546,8 +712,11 @@ def _number(value: Any) -> Any:
     return int(number) if number.is_integer() else number
 
 
-def _sum(values: Any) -> float:
-    return sum(_number(value) or 0 for value in values)
+def _sum_or_none(values: Any) -> Optional[float]:
+    numbers = [_number(value) for value in values]
+    if any(value is None for value in numbers):
+        return None
+    return sum(numbers)
 
 
 def _text(value: Any) -> str:
@@ -561,6 +730,30 @@ def _stage_key(value: Any) -> str:
     if isinstance(number, int):
         return str(number)
     return "" if value is None else str(value).strip()
+
+
+def _excel_columns(start: str, end: str) -> List[str]:
+    def number(column: str) -> int:
+        result = 0
+        for character in column:
+            result = result * 26 + ord(character.upper()) - 64
+        return result
+
+    def name(index: int) -> str:
+        value = ""
+        while index:
+            index, remainder = divmod(index - 1, 26)
+            value = chr(65 + remainder) + value
+        return value
+
+    return [name(index) for index in range(number(start), number(end) + 1)]
+
+
+def _column_number(column: str) -> int:
+    result = 0
+    for character in column:
+        result = result * 26 + ord(character.upper()) - 64
+    return result
 
 
 def _json_value(value: Any) -> Any:

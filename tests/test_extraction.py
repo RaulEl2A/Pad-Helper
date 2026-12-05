@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 import pandas as pd
 
-from logic.calc_chemical import calculate_chemical_forecast
+from logic.calc_chemical import build_ts_chemical_index, calculate_chemical_forecast
 from logic.calc_final_sand import calculate_final_sand
 from logic.calc_time import calculate_time_summary
 from logic.calc_wellbore import calculate_capacity_to_depth
@@ -21,6 +21,8 @@ from logic.pad_data_json import (
 )
 from logic.parser_ts import TSParser
 from logic.parser_ttmt import TTMTParser
+from logic.diagnostics import ExtractionDiagnostic
+from models.app_state import AppState
 from ui.main_window import PadHelperApp
 
 
@@ -139,6 +141,45 @@ def build_ts_data():
 
 
 class WorkbookLoadingTests(unittest.TestCase):
+    def test_operator_diagnostic_includes_action_and_continuation(self):
+        diagnostic = ExtractionDiagnostic(
+            severity="data_error",
+            message="An expected numeric value is invalid.",
+            action="Check the source cell and enter a valid number.",
+            can_continue=True,
+            affected_data="this value was left missing",
+            file="Well A.xlsx",
+            worksheet="Database",
+            cell="FC24",
+        )
+
+        message = diagnostic.operator_message()
+
+        self.assertIn("Well A.xlsx, Database, FC24", message)
+        self.assertIn("enter a valid number", message)
+        self.assertIn("Extraction can continue", message)
+        self.assertIn("left missing", message)
+
+    def test_pad_load_summary_counts_missing_sheets_and_warnings(self):
+        app = PadHelperApp.__new__(PadHelperApp)
+        app.state = AppState(
+            ttmt_data={
+                "list_tab": {"pad_name": "Warwick", "wells": ["Well A", "Well B"]},
+                "diagnostics": [
+                    {"severity": "warning", "message": "One questionable value"}
+                ],
+            }
+        )
+        app._add_missing_ts_diagnostics(
+            app.state.ttmt_data["list_tab"]["wells"],
+            app.state.ts_data,
+        )
+
+        self.assertEqual(
+            app._pad_load_summary(),
+            "Pad loaded: Warwick | 2 wells | 2 missing Tech Sheets | 3 warnings | 0 data errors",
+        )
+
     def test_sheet_names_are_trimmed_and_case_insensitive(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "layout.xlsx"
@@ -229,7 +270,7 @@ class WorkbookLoadingTests(unittest.TestCase):
         chem.iat[7, 3] = "StageStrap"
         chem.iat[7, 5] = 5
 
-        parsed = TSParser({"Chem": chem}).parse_all()
+        parsed = TSParser({"Chem": chem}, "well.xlsx").parse_all()
         stage_rows = parsed["chem_tab"]["stage_strap_rows"]
 
         self.assertEqual(len(stage_rows), 2)
@@ -238,6 +279,112 @@ class WorkbookLoadingTests(unittest.TestCase):
         self.assertTrue(any("Invalid numeric value" in item for item in parsed["warnings"]))
         self.assertTrue(any("Invalid stage number" in item for item in parsed["warnings"]))
         self.assertTrue(any("more than one active StageStrap row" in item for item in parsed["warnings"]))
+        invalid_usage = next(
+            item
+            for item in parsed["diagnostics"]
+            if item["cell"] == "E6"
+        )
+        self.assertEqual(invalid_usage["severity"], "data_error")
+        self.assertEqual(invalid_usage["file"], "well.xlsx")
+
+    def test_blank_stage_strap_usage_remains_null_and_retained(self):
+        chem = pd.DataFrame([[""] * 5 for _ in range(6)])
+        chem.iat[4, 4] = "Chemical A"
+        chem.iat[5, 1] = 1
+        chem.iat[5, 3] = "StageStrap"
+
+        parsed = TSParser({"Chem": chem}, "well.xlsx").parse_all()
+
+        self.assertEqual(len(parsed["chem_tab"]["stage_strap_rows"]), 1)
+        row = parsed["chem_tab"]["stage_strap_rows"][0]
+        self.assertIsNone(row["usage"]["Chemical A"])
+        self.assertIsNone(row["has_stage_activity"])
+        self.assertTrue(
+            any(
+                item["worksheet"] == "Chem"
+                and item["cell"] == "E6"
+                and item["severity"] == "warning"
+                for item in parsed["diagnostics"]
+            )
+        )
+
+    def test_empty_timelog_template_rows_do_not_create_numeric_warnings(self):
+        parsed = TTMTParser({"TimeLog": pd.DataFrame([[""] * 19 for _ in range(8)])}).parse_all()
+
+        self.assertEqual(parsed["timelog_data"]["rows"], [])
+        self.assertFalse(
+            any("TimeLog" in item.get("worksheet", "") for item in parsed["diagnostics"])
+        )
+
+    def test_invalid_timelog_timestamp_is_reported_at_source_cell(self):
+        list_sheet = pd.DataFrame([[""] * 10 for _ in range(3)])
+        list_sheet.iat[2, 3] = "Well A"
+        list_sheet.iat[2, 9] = 8
+        timelog = pd.DataFrame([[""] * 19 for _ in range(5)])
+        timelog.iat[4, 10] = "Well A"
+        timelog.iat[4, 11] = 1
+        timelog.iat[4, 14] = "Frac"
+        timelog.iat[4, 16] = "Yes"
+        timelog.iat[4, 17] = "not a timestamp"
+
+        parsed = TTMTParser(
+            {"List": list_sheet, "TimeLog": timelog},
+            "Pad.xlsx",
+        ).parse_all()
+
+        self.assertEqual(len(parsed["timelog_data"]["rows"]), 1)
+        self.assertTrue(
+            any(
+                item["worksheet"] == "TimeLog"
+                and item["cell"] == "R5"
+                and item["severity"] == "data_error"
+                for item in parsed["diagnostics"]
+            )
+        )
+
+    def test_database_actual_usage_rejects_malformed_nonblank_value(self):
+        database = pd.DataFrame([[""] * 159 for _ in range(6)])
+        database.iat[5, 139] = "not numeric"
+        design = pd.DataFrame([[""] * 54 for _ in range(2)])
+
+        parsed = TSParser(
+            {"Database": database, "Design": design},
+            "Well A.xlsx",
+        ).parse_all()
+
+        row = parsed["database_tab"]["rows"][0]
+        self.assertIsNone(row["actual_chemical_values"]["EJ"])
+        self.assertEqual(
+            row["invalid_actual_chemical_values"]["EJ"],
+            "not numeric",
+        )
+        self.assertTrue(
+            any(
+                item["file"] == "Well A.xlsx"
+                and item["worksheet"] == "Database"
+                and item["cell"] == "EJ6"
+                and item["severity"] == "data_error"
+                for item in parsed["diagnostics"]
+            )
+        )
+
+    def test_sandbol_malformed_numeric_is_null_and_retains_raw_value(self):
+        sandbol = pd.DataFrame([[""] * 13 for _ in range(13)])
+        sandbol.iat[12, 5] = "LOAD-1"
+        sandbol.iat[12, 4] = "not numeric"
+
+        parsed = TTMTParser({"SandBOL": sandbol}, "pad.xlsx").parse_all()
+        record = parsed["sandbol_tab"]["records"][0]
+
+        self.assertIsNone(record["miles"])
+        self.assertEqual(record["raw_values"]["miles"], "not numeric")
+        self.assertEqual(record["invalid_values"]["miles"], "not numeric")
+        self.assertTrue(
+            any(
+                item["worksheet"] == "SandBOL" and item["cell"] == "E13"
+                for item in parsed["diagnostics"]
+            )
+        )
 
 
 class PadDataJsonTests(unittest.TestCase):
@@ -295,7 +442,7 @@ class PadDataJsonTests(unittest.TestCase):
 
     def test_units_are_explicit_or_unknown(self):
         self.assertEqual(
-            self.document["pad"]["sand"]["on_location"]["unit"], "lb"
+            self.document["pad"]["sand"]["on_location"]["unit"], None
         )
         self.assertIsNone(
             self.document["pad"]["chemicals"][0]["quantity"]["unit"]
@@ -355,6 +502,24 @@ class PadDataJsonTests(unittest.TestCase):
         self.assertGreater(sand_result["summary"]["total_remaining_design"], 0)
         self.assertEqual(wellbore_result["total_bbl"], 50.0)
 
+    def test_missing_chemical_usage_is_not_added_as_zero_sample(self):
+        index = build_ts_chemical_index(
+            {
+                "Well A": {
+                    "chem_tab": {
+                        "stage_strap_rows": [
+                            {
+                                "stage_number": 1,
+                                "usage": {"Chemical A": None},
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+
+        self.assertEqual(index, {})
+
     def test_json_file_round_trip(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "pad.json"
@@ -391,8 +556,37 @@ class PadDataJsonTests(unittest.TestCase):
             adapt_pad_data_document(document)
 
         document = copy.deepcopy(self.document)
-        document["schema_version"] = 2
+        document["schema_version"] = 3
         with self.assertRaisesRegex(ValueError, "Unsupported Pad Helper JSON schema"):
+            adapt_pad_data_document(document)
+
+    def test_v1_json_remains_loadable(self):
+        document = copy.deepcopy(self.document)
+        document["schema_version"] = 1
+        document["tech_sheets"][0].pop("database", None)
+        document["tech_sheets"][0].pop("info_cells", None)
+        document["tech_sheets"][0].pop("chemical_usage_units", None)
+        for stage in document["tech_sheets"][0]["chemical_stages"]:
+            stage["chemicals"] = [
+                {"name": name, "value": value, "unit": None}
+                for name, value in zip(
+                    document["tech_sheets"][0]["chemical_names"],
+                    stage.pop("usage"),
+                )
+            ]
+
+        _, ts_data = adapt_pad_data_document(document)
+
+        self.assertEqual(
+            ts_data["Well 1"]["chem_tab"]["stage_strap_rows"][0]["usage"]["XLB"],
+            12.5,
+        )
+
+    def test_invalid_v2_positional_usage_is_rejected(self):
+        document = copy.deepcopy(self.document)
+        document["tech_sheets"][0]["chemical_stages"][0]["usage"][0] = "bad"
+
+        with self.assertRaisesRegex(ValueError, "must be a number or null"):
             adapt_pad_data_document(document)
 
 

@@ -2,9 +2,11 @@ import os
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from logic.diagnostics import ExtractionDiagnostic
 from logic.excel_loader import ExcelLoader
 from logic.parser_ttmt import TTMTParser
 from logic.parser_ts import TSParser
+from logic.extraction_service import matching_wells
 from logic.pad_data_json import (
     adapt_pad_data_document,
     build_pad_data_document,
@@ -16,6 +18,7 @@ from ui.tab_chemical import ChemicalTab
 from ui.tab_final_sand import FinalSandTab
 from ui.tab_time import TimeTab
 from ui.tab_wellbore import WellboreTab
+from ui.diagnostic_dialogs import show_error_dialog
 
 
 class PadHelperApp:
@@ -224,13 +227,19 @@ class PadHelperApp:
                 required_sheets,
             )
 
-            parser = TTMTParser(workbook_sheets)
+            parser = TTMTParser(workbook_sheets, file_path)
             parsed_data = parser.parse_all()
             if parsed_data.get("warnings"):
+                diagnostics = [
+                    ExtractionDiagnostic.from_dict(item).operator_message()
+                    for item in parsed_data.get("diagnostics", [])
+                ]
                 messagebox.showwarning(
                     "TMT Extraction Warnings",
                     "Review the TMT extraction warnings:\n\n"
-                    + "\n".join(parsed_data["warnings"][:20]),
+                    + "\n".join(
+                        (diagnostics or parsed_data["warnings"])[:20]
+                    ),
                 )
 
             self.state.ttmt_file_path = file_path
@@ -240,10 +249,15 @@ class PadHelperApp:
                 "tech_sheets": [],
             }
             self.state.diagnostics = []
+            self.state.source_manifest = {}
             self.state.ts_file_paths = []
             self.state.matched_ts_files = []
             self.state.unmatched_ts_files = []
             self.state.ts_data = {}
+            self._add_missing_ts_diagnostics(
+                parsed_data.get("list_tab", {}).get("wells", []),
+                self.state.ts_data,
+            )
 
             self.lbl_ttmt_file.config(
                 text=os.path.basename(file_path)
@@ -251,7 +265,7 @@ class PadHelperApp:
             self.lbl_matched_ts.config(text="0")
             self.lbl_unmatched_ts.config(text="0")
             self.lbl_status.config(
-                text="TT and MT loaded successfully."
+                text=self._pad_load_summary()
             )
 
             self.refresh_tabs()
@@ -262,7 +276,12 @@ class PadHelperApp:
             )
 
         except Exception as exc:
-            messagebox.showerror("Load Error", str(exc))
+            show_error_dialog(
+                self.root,
+                "TMT Load Error",
+                "The TMT workbook could not be processed. Check that the file is a valid Excel workbook with the expected worksheets.",
+                exc,
+            )
             self.lbl_status.config(
                 text="Failed to load TT and MT file."
             )
@@ -338,7 +357,7 @@ class PadHelperApp:
 
                 workbook_sheets = self.loader.read_multiple_sheets(
                     file_path,
-                    ["Wellbore", "Chem"],
+                    ["Info", "Wellbore", "Chem", "Design", "Database"],
                 )
 
                 parser = TSParser(workbook_sheets, file_path)
@@ -351,8 +370,11 @@ class PadHelperApp:
                 # alongside those existing fields.
                 combined_data = dict(wellbore_data)
                 combined_data["chem_tab"] = chem_data
+                combined_data["info_tab"] = parsed_ts_data.get("info_tab", {})
+                combined_data["database_tab"] = parsed_ts_data.get("database_tab", {})
                 combined_data["source_file"] = os.path.basename(file_path)
                 combined_data["warnings"] = parsed_ts_data.get("warnings", [])
+                combined_data["diagnostics"] = parsed_ts_data.get("diagnostics", [])
 
                 ts_data[matched_well] = combined_data
                 for warning in parsed_ts_data.get("warnings", []):
@@ -366,11 +388,6 @@ class PadHelperApp:
                     chem_data.get("chemical_count", 0),
                 )
 
-                for warning in chem_data.get("warnings", []):
-                    chem_warnings.append(
-                        f"{os.path.basename(file_path)}: {warning}"
-                    )
-
             self.state.ts_file_paths = list(file_paths)
             self.state.matched_ts_files = matched
             self.state.unmatched_ts_files = unmatched
@@ -383,17 +400,12 @@ class PadHelperApp:
                 for well_name, data in ts_data.items()
             ]
             self.state.diagnostics = association_warnings
+            self._add_missing_ts_diagnostics(ttmt_wells, ts_data)
 
             self.lbl_matched_ts.config(text=str(len(matched)))
             self.lbl_unmatched_ts.config(text=str(len(unmatched)))
             self.lbl_status.config(
-                text=(
-                    f"Loaded {len(file_paths)} TS file(s). "
-                    f"Matched: {len(matched)} | "
-                    f"Unmatched: {len(unmatched)} | "
-                    f"Chemicals found: {chem_name_count} | "
-                    f"StageStrap rows: {chem_stage_count}"
-                )
+                text=self._pad_load_summary()
             )
 
             if unmatched:
@@ -408,15 +420,37 @@ class PadHelperApp:
                 )
 
             if chem_warnings:
+                operator_messages = [
+                    ExtractionDiagnostic.from_dict(item).operator_message()
+                    for data in ts_data.values()
+                    for item in data.get("diagnostics", [])
+                ]
+                operator_messages.extend(
+                    ExtractionDiagnostic(
+                        severity="warning",
+                        message=str(item),
+                        action="Review the Tech Sheet filename and well association.",
+                        can_continue=True,
+                        affected_data="the unmatched or duplicate file was skipped",
+                    ).operator_message()
+                    for item in association_warnings
+                )
                 messagebox.showwarning(
                     "Tech Sheet Warnings",
-                    "\n\n".join(chem_warnings[:20]),
+                    "\n\n".join(
+                        (operator_messages or chem_warnings)[:20]
+                    ),
                 )
 
             self.refresh_tabs()
 
         except Exception as exc:
-            messagebox.showerror("Load Error", str(exc))
+            show_error_dialog(
+                self.root,
+                "Tech Sheet Load Error",
+                "One or more Tech Sheet workbooks could not be processed. Check that the selected files are valid and use the expected worksheet layout.",
+                exc,
+            )
             self.lbl_status.config(text="Failed to load TS files.")
 
     def _matching_ts_wells(
@@ -424,25 +458,81 @@ class PadHelperApp:
         base_name: str,
         ttmt_wells,
     ) -> list[str]:
-        matches = []
-        for well in ttmt_wells:
-            well_lower = well.lower().strip()
-            if not well_lower:
-                continue
-            parts = well_lower.split()
-
-            if well_lower in base_name or all(
-                part in base_name for part in parts[:2]
-            ):
-                matches.append(well)
-
-        return matches
+        return matching_wells(base_name, ttmt_wells)
 
     def refresh_tabs(self) -> None:
         self.chemical_tab.update_from_state(self.state)
         self.time_tab.update_from_state(self.state)
         self.final_sand_tab.update_from_state(self.state)
         self.wellbore_tab.update_from_state(self.state)
+
+    def _add_missing_ts_diagnostics(self, wells, ts_data) -> None:
+        present = {
+            item.get("message")
+            for item in self.state.diagnostics
+            if isinstance(item, dict)
+        }
+        for well_name in wells:
+            if well_name in ts_data:
+                continue
+            message = f"Tech Sheet not found for {well_name}."
+            if message not in present:
+                self.state.diagnostics.append(
+                    ExtractionDiagnostic(
+                        severity="warning",
+                        message=message,
+                        action="Select the Tech Sheet workbook for this well when available.",
+                        can_continue=True,
+                        affected_data="TMT data was loaded; Tech Sheet-dependent calculations may be unavailable",
+                    ).to_dict()
+                )
+
+    def _pad_load_summary(self) -> str:
+        if not self.state.ttmt_data:
+            return "Ready"
+        list_tab = self.state.ttmt_data.get("list_tab", {})
+        wells = list_tab.get("wells", [])
+        missing_ts = sum(1 for well in wells if well not in self.state.ts_data)
+        diagnostics = []
+        tmt_data = self.state.ttmt_data
+        tmt_diagnostics = tmt_data.get("diagnostics", []) or []
+        if tmt_diagnostics:
+            diagnostics.extend(tmt_diagnostics)
+        else:
+            diagnostics.extend(
+                {"severity": "warning", "message": warning}
+                for warning in tmt_data.get("warnings", []) or []
+            )
+        diagnostics.extend(
+            item if isinstance(item, dict) else {"severity": "warning", "message": str(item)}
+            for item in self.state.diagnostics
+        )
+        for data in self.state.ts_data.values():
+            if data.get("diagnostics"):
+                diagnostics.extend(data["diagnostics"])
+            else:
+                diagnostics.extend(
+                    {"severity": "warning", "message": warning}
+                    for warning in data.get("warnings", []) or []
+                )
+        unique = {
+            (
+                item.get("severity", "warning"),
+                item.get("message", ""),
+                item.get("file", ""),
+                item.get("worksheet", ""),
+                item.get("cell", ""),
+            )
+            for item in diagnostics
+        }
+        warning_count = sum(item[0] == "warning" for item in unique)
+        data_error_count = sum(item[0] == "data_error" for item in unique)
+        pad_name = list_tab.get("pad_name") or "Unknown pad"
+        return (
+            f"Pad loaded: {pad_name} | {len(wells)} wells | "
+            f"{missing_ts} missing Tech Sheets | {warning_count} warnings | "
+            f"{data_error_count} data errors"
+        )
 
     def export_json_file(self) -> None:
         if not self.state.ttmt_data:
@@ -467,13 +557,20 @@ class PadHelperApp:
                 self.state.source_metadata,
                 self.state.diagnostics,
             )
+            if self.state.source_manifest:
+                document["source_manifest"] = self.state.source_manifest
             save_pad_data_file(file_path, document)
             self.lbl_status.config(
                 text=f"Extracted data exported to {os.path.basename(file_path)}."
             )
             messagebox.showinfo("Export Complete", "Pad Helper JSON exported.")
         except Exception as exc:
-            messagebox.showerror("Export Error", str(exc))
+            show_error_dialog(
+                self.root,
+                "JSON Export Error",
+                "The extracted data could not be exported. Check the destination path and available disk space.",
+                exc,
+            )
 
     def load_json_file(self) -> None:
         file_path = filedialog.askopenfilename(
@@ -490,6 +587,7 @@ class PadHelperApp:
             self.state.ttmt_data = ttmt_data
             self.state.ts_data = ts_data
             self.state.source_metadata = document.get("sources", {})
+            self.state.source_manifest = document.get("source_manifest", {})
             diagnostics = document.get("diagnostics", {})
             self.state.diagnostics = list(
                 diagnostics.get("application", []) or []
@@ -500,6 +598,10 @@ class PadHelperApp:
             ]
             self.state.matched_ts_files = list(self.state.ts_file_paths)
             self.state.unmatched_ts_files = []
+            self._add_missing_ts_diagnostics(
+                ttmt_data.get("list_tab", {}).get("wells", []),
+                ts_data,
+            )
 
             self.lbl_ttmt_file.config(
                 text=f"JSON: {os.path.basename(file_path)}"
@@ -507,14 +609,24 @@ class PadHelperApp:
             self.lbl_matched_ts.config(text=str(len(ts_data)))
             self.lbl_unmatched_ts.config(text="0")
             self.lbl_status.config(
-                text=f"Extracted JSON loaded: {os.path.basename(file_path)}."
+                text=self._pad_load_summary()
             )
             self.refresh_tabs()
 
-            warnings = (
-                list(diagnostics.get("tmt", []) or [])
-                + list(self.state.diagnostics)
-            )
+            warnings = [
+                str(item) for item in diagnostics.get("tmt", []) or []
+            ]
+            structured = list(diagnostics.get("tmt_details", []) or [])
+            structured.extend(diagnostics.get("application", []) or [])
+            for entries in (diagnostics.get("tech_sheets", {}) or {}).values():
+                structured.extend(entries or [])
+            for item in structured:
+                if isinstance(item, dict):
+                    warnings.append(
+                        ExtractionDiagnostic.from_dict(item).operator_message()
+                    )
+                else:
+                    warnings.append(str(item))
             for sheet in document.get("tech_sheets", []):
                 warnings.extend(
                     f"{sheet.get('well_name', 'Tech Sheet')}: {warning}"
@@ -527,7 +639,12 @@ class PadHelperApp:
                     + "\n".join(warnings[:20]),
                 )
         except Exception as exc:
-            messagebox.showerror("JSON Load Error", str(exc))
+            show_error_dialog(
+                self.root,
+                "JSON Load Error",
+                "The selected JSON could not be loaded. Choose a valid Pad Helper JSON file or review its schema version.",
+                exc,
+            )
 
     def run(self) -> None:
         self.root.mainloop()

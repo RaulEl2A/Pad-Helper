@@ -404,6 +404,49 @@ class ChemicalTab:
         self.state = state
         self.recalculate(show_errors=False)
 
+    def export_settings(self) -> dict:
+        return {
+            "average_mode": self.cmb_average_mode.get(),
+            "stage_count": self.entry_stage_count.get(),
+            "start_stage": self.entry_start_stage.get(),
+            "zero_stage_count": self.entry_zero_stages.get(),
+            "estimated_pad_hours_left": self.entry_hours_left.get(),
+            "manual_usage": self.manual_usage,
+            "chemical_profiles": self.chemical_profiles,
+            "container_assignments": self.container_assignments,
+            "receiving_containers": self.receiving_containers,
+            "cut_confirmations": self.cut_confirmations,
+        }
+
+    def import_settings(self, settings: dict) -> None:
+        if settings.get("average_mode") in (
+            "Last X Stages",
+            "From Stage Number",
+        ):
+            self.cmb_average_mode.set(settings["average_mode"])
+        self._set_entry(self.entry_stage_count, settings.get("stage_count", "5"))
+        self._set_entry(self.entry_start_stage, settings.get("start_stage", ""))
+        self._set_entry(
+            self.entry_zero_stages,
+            settings.get("zero_stage_count", "2"),
+        )
+        self._set_entry(
+            self.entry_hours_left,
+            settings.get("estimated_pad_hours_left", ""),
+        )
+        self.manual_usage = dict(settings.get("manual_usage", {}) or {})
+        self.chemical_profiles = dict(
+            settings.get("chemical_profiles", {}) or {}
+        )
+        self.container_assignments = dict(
+            settings.get("container_assignments", {}) or {}
+        )
+        self.receiving_containers = dict(
+            settings.get("receiving_containers", {}) or {}
+        )
+        self.cut_confirmations = dict(settings.get("cut_confirmations", {}) or {})
+        self.recalculate(show_errors=False)
+
     def recalculate(self, show_errors: bool = True) -> None:
         self._clear_table()
 
